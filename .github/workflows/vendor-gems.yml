@@ -14,6 +14,9 @@ on:
     branches-ignore:
       - main
       - master
+      - vendor-gems-update
+  schedule:
+    - cron: "0 * * * *"
   workflow_dispatch:
     inputs:
       pull_request:
@@ -28,7 +31,7 @@ defaults:
 
 jobs:
   vendor-gems:
-    if: github.repository_owner == 'Homebrew'
+    if: github.repository == 'Homebrew/brew'
     runs-on: macos-26
     permissions:
       contents: write
@@ -43,73 +46,116 @@ jobs:
           core: false
           cask: false
 
-      - name: Configure Git user
-        if: github.event_name != 'pull_request'
-        uses: Homebrew/actions/git-user-config@adc387859055a3361ce97cd8b835d79563269a3f # 2026.12.21.1
-        with:
-          username: github-actions[bot]
-
       - name: Prepare push target
         id: push-target
         if: github.event_name != 'pull_request'
         run: |
-          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]
+          if [[ "${GITHUB_EVENT_NAME}" == "schedule" ]]
           then
-            head_repo=$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR}" --jq '.head.repo.full_name')
+            branch=vendor-gems-update
+            if git show-ref --verify --quiet "refs/remotes/origin/${branch}"
+            then
+              git checkout "${branch}"
+            else
+              git checkout --no-track -B "${branch}" origin/HEAD
+            fi
+          else
+            gem_files='^Library/Homebrew/Gemfile(\.lock)?$'
+            if [[ "${GITHUB_EVENT_NAME}" == "push" ]]
+            then
+              # New branches have no previous tip, so use the PR diff below.
+              if [[ -n "${BEFORE}" ]]
+              then
+                git cat-file -e "${BEFORE}" || git fetch origin "${BEFORE}" || exit 0
+                files=$(git diff --name-only "${BEFORE}" HEAD)
+                grep -Eq "${gem_files}" <<< "${files}" || exit 0
+              fi
+
+              PR=$(gh pr list --head "${GITHUB_REF_NAME}" --json number,isCrossRepository \
+                --jq 'map(select(.isCrossRepository == false))[0].number // empty')
+              [[ -n "${PR}" ]] || exit 0
+            fi
+
+            head_repo=$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR}" --jq 'select(.state == "open") | .head.repo.full_name')
             if ! grep -Fxq "${GITHUB_REPOSITORY}" <<< "$head_repo"
             then
-              echo "::error::Pull request must be from ${GITHUB_REPOSITORY}."
+              echo "::error::Pull request must be open and from ${GITHUB_REPOSITORY}."
               exit 1
             fi
             gh pr checkout "${PR}"
-          else
-            git fetch origin "+refs/heads/${GITHUB_REF_NAME}:refs/remotes/origin/${GITHUB_REF_NAME}"
-            git checkout --no-track -B "${GITHUB_REF_NAME}" "origin/${GITHUB_REF_NAME}"
+
+            # A rebase can include Gemfile changes from the base branch in a push.
+            files=$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR}/files" --paginate --jq '.[].filename')
+            grep -Eq "${gem_files}" <<< "${files}" || exit 0
+
+            branch="$(git branch --show-current)"
           fi
-
-          branch="$(git branch --show-current)"
           echo "branch=${branch}" >> "$GITHUB_OUTPUT"
-
-          gem_name="$(echo "${branch}" | sed -E 's|.*/||;s|(.*)-.*$|\1|')"
-          echo "gem_name=${gem_name}" >> "$GITHUB_OUTPUT"
         env:
-          PR: ${{ github.event.pull_request.number || github.event.inputs.pull_request }}
+          BEFORE: ${{ !github.event.created && github.event.before || '' }}
+          PR: ${{ inputs.pull_request }}
           GITHUB_TOKEN: ${{ github.token }}
         working-directory: ${{ steps.set-up-homebrew.outputs.repository-path }}
 
-      - name: Vendor Gems
+      - name: Configure Git user
+        if: steps.push-target.outputs.branch
+        uses: Homebrew/actions/git-user-config@adc387859055a3361ce97cd8b835d79563269a3f # 2026.12.21.1
+        with:
+          username: ${{ github.event_name == 'schedule' && 'BrewTestBot' || 'github-actions[bot]' }}
+
+      - name: Set up commit signing
+        if: github.event_name == 'schedule'
+        uses: Homebrew/actions/setup-commit-signing@adc387859055a3361ce97cd8b835d79563269a3f # 2026.12.21.1
+        with:
+          signing_key: ${{ secrets.BREWTESTBOT_SSH_SIGNING_KEY }}
+
+      - name: Vendor gems and update RBI files
         run: |
-          if [[ "${GITHUB_EVENT_NAME}" == "pull_request" ]]
+          if [[ "${GITHUB_EVENT_NAME}" == "schedule" ]]
           then
             brew vendor-gems --non-bundler-gems --no-commit
           else
-            brew vendor-gems --non-bundler-gems
+            brew vendor-gems --no-commit
           fi
+          brew typecheck --update
 
-      - name: Update RBI files
-        run: brew typecheck --update
-
-      - name: Commit RBI changes
-        if: github.event_name != 'pull_request'
-        env:
-          GEM_NAME: ${{ steps.push-target.outputs.gem_name }}
+      - name: Commit changes
+        id: commit
+        if: steps.push-target.outputs.branch
         working-directory: ${{ steps.set-up-homebrew.outputs.repository-path }}
         run: |
-          if [[ -n "$(git status --porcelain -- "Library/Homebrew/sorbet")" ]]
+          git add Library/Homebrew/Gemfile.lock Library/Homebrew/vendor/bundle \
+                  Library/Homebrew/vendor/gems Library/Homebrew/sorbet
+          if ! git diff --cached --quiet
           then
-            git add "Library/Homebrew/sorbet"
-            git commit -m "Update RBI files for ${GEM_NAME}." \
+            git commit -m "Update vendored gems and RBI files." \
                        -m "Autogenerated by the [vendor-gems](https://github.com/Homebrew/brew/blob/HEAD/.github/workflows/vendor-gems.yml) workflow."
+            echo "committed=true" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Push to pull request
-        if: github.event_name != 'pull_request'
+          # An earlier run may have pushed the update but failed to open its PR.
+          if [[ -n "$(git rev-list -1 origin/HEAD..HEAD)" ]]
+          then
+            echo "ahead=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Push commits
+        if: steps.commit.outputs.committed == 'true'
         uses: Homebrew/actions/git-try-push@adc387859055a3361ce97cd8b835d79563269a3f # 2026.12.21.1
         with:
-          token: ${{ github.token }}
+          token: ${{ github.event_name == 'schedule' && secrets.HOMEBREW_GITHUB_PUBLIC_REPO_TOKEN || github.token }}
           directory: ${{ steps.set-up-homebrew.outputs.repository-path }}
           branch: ${{ steps.push-target.outputs.branch }}
           force: true
+          origin_branch: ${{ github.event_name == 'schedule' && 'HEAD' || steps.push-target.outputs.branch }}
+
+      - name: Open a pull request
+        if: github.event_name == 'schedule' && steps.commit.outputs.ahead == 'true'
+        uses: Homebrew/actions/get-or-create-pull-request@adc387859055a3361ce97cd8b835d79563269a3f # 2026.12.21.1
+        with:
+          head: ${{ steps.push-target.outputs.branch }}
+          working-directory: ${{ steps.set-up-homebrew.outputs.repository-path }}
+          token: ${{ secrets.HOMEBREW_GITHUB_PUBLIC_REPO_TOKEN }}
 
       - name: Check vendor and RBI files are in sync
         if: github.event_name == 'pull_request'
