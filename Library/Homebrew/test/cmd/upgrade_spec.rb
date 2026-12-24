@@ -1794,4 +1794,16 @@ RSpec.describe Homebrew::Cmd::UpgradeCmd do
   end
 
   it_behaves_like "reinstall_pkgconf_if_needed"
+
+  it "skips the upgrade prompt when the preview has no changes" do
+    allow(cmd).to receive(:upgrade_outdated_formulae!)
+    expect(cmd.preview_upgrades([], nil)).to be_empty
+  end
+
+  it "keeps failed lookups out of the list of packages to upgrade" do
+    command = described_class.new(["--dry-run", "missing"])
+    error = FormulaOrCaskUnavailableError.new("missing")
+    stub_resolved_items(command, [error])
+    expect(command.upgrade_targets(ask: false)).to eq([[], [], [error]])
+  end
 end
