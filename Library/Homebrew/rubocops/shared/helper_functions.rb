@@ -95,10 +95,11 @@ module RuboCop
       # Check if negation is present in the given node.
       sig { params(node: RuboCop::AST::Node).returns(T::Boolean) }
       def expression_negated?(node)
-        return false unless node.parent&.send_type?
-        return false unless node.parent.method_name.equal?(:!)
+        parent = node.parent
+        return false unless parent.is_a?(RuboCop::AST::SendNode)
+        return false unless parent.method_name.equal?(:!)
 
-        !!offending_node(node.parent)
+        !!offending_node(parent)
       end
 
       # Returns the class node's name, or nil if not a class node.
